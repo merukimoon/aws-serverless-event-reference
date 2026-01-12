@@ -1,0 +1,17 @@
+{
+    "name": "serverless-contact",
+    "description": "Tooling wrapper for the serverless-contact SAM project (runs API + worker tests).",
+    "version": "0.0.1",
+    "private": true,
+    "devDependencies": {
+    "vitest": "^2.1.9",
+    "@vitest/coverage-v8": "^2.1.9"
+    },
+    "scripts": {
+        "postinstall": "npm ci --prefix src/api && npm ci --prefix src/worker",
+        "test": "vitest run",
+        "test:watch": "vitest",
+        "typecheck": "npm --prefix src/api run typecheck && npm --prefix src/worker run typecheck",
+        "verify": "npm test && npm run typecheck && sam validate && sam build"
+    }
+}

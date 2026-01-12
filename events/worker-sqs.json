@@ -1,0 +1,20 @@
+{
+  "Records": [
+    {
+      "messageId": "11111111-1111-1111-1111-111111111111",
+      "receiptHandle": "AQEB...==",
+      "body": "{\"version\":\"0\",\"id\":\"22222222-2222-2222-2222-222222222222\",\"detail-type\":\"ContactSubmitted\",\"source\":\"serverless-contact\",\"account\":\"<ACCOUNT_ID>\",\"time\":\"2026-01-01T00:00:00.000Z\",\"region\":\"<REGION>\",\"resources\":[],\"detail\":{\"messageId\":\"33333333-3333-3333-3333-333333333333\",\"correlationId\":\"corr-123\",\"receivedAt\":\"2026-01-01T00:00:00.000Z\",\"idempotencyKeyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}",
+      "attributes": {
+        "ApproximateReceiveCount": "1",
+        "SentTimestamp": "1767225600000",
+        "SenderId": "<ACCOUNT_ID>",
+        "ApproximateFirstReceiveTimestamp": "1767225600000"
+      },
+      "messageAttributes": {},
+      "md5OfBody": "00000000000000000000000000000000",
+      "eventSource": "aws:sqs",
+      "eventSourceARN": "arn:aws:sqs:<REGION>:<ACCOUNT_ID>:<QUEUE_NAME>",
+      "awsRegion": "<REGION>"
+    }
+  ]
+}

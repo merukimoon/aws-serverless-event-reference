@@ -1,0 +1,148 @@
+name: Deploy Prod
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  STACK_NAME: serverless-contact-prod
+  SAM_CONFIG_ENV: prod
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: prod
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Setup SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify
+        run: npm run verify
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN_PROD }}
+          role-session-name: gha-serverless-contact-prod
+
+      - name: Deploy (prod)
+        working-directory: .
+        run: |
+          set -euo pipefail
+          sam deploy \
+            --config-file samconfig.toml \
+            --config-env "${SAM_CONFIG_ENV}" \
+            --stack-name "${STACK_NAME}" \
+            --template-file .aws-sam/build/template.yaml \
+            --resolve-s3 \
+            --capabilities CAPABILITY_IAM \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --no-progressbar
+
+      - name: Debug CloudFormation (on failure)
+        if: failure()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+
+          echo "Region: ${AWS_REGION}"
+          echo "Stack: ${STACK_NAME}"
+
+          echo ""
+          echo "Describe stack status"
+          aws cloudformation describe-stacks \
+            --region "${AWS_REGION}" \
+            --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].{StackStatus:StackStatus,StackStatusReason:StackStatusReason,LastUpdatedTime:LastUpdatedTime}" \
+            --output table || true
+
+          echo ""
+          echo "Last 50 stack events (most recent first)"
+          aws cloudformation describe-stack-events \
+            --region "${AWS_REGION}" \
+            --stack-name "${STACK_NAME}" \
+            --max-items 50 \
+            --query "StackEvents[*].{Time:Timestamp,Status:ResourceStatus,Type:ResourceType,LogicalId:LogicalResourceId,Reason:ResourceStatusReason}" \
+            --output table || true
+      - name: Debug CloudFormation ChangeSets (on failure)
+        if: failure()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+
+          echo "Region: ${AWS_REGION}"
+          echo "Stack: ${STACK_NAME}"
+
+          echo ""
+          echo "List change sets (most recent first)"
+          aws cloudformation list-change-sets \
+            --region "${AWS_REGION}" \
+            --stack-name "${STACK_NAME}" \
+            --query "Summaries[*].{Name:ChangeSetName,Status:Status,Reason:StatusReason,Created:CreationTime}" \
+            --output table || true
+
+          echo ""
+          echo "Describe most recent change set"
+          CS_NAME=$(aws cloudformation list-change-sets \
+            --region "${AWS_REGION}" \
+            --stack-name "${STACK_NAME}" \
+            --query "Summaries[0].ChangeSetName" \
+            --output text 2>/dev/null || true)
+
+          if [ -z "${CS_NAME}" ] || [ "${CS_NAME}" = "None" ]; then
+            echo "No change set found for stack ${STACK_NAME}"
+            exit 0
+          fi
+
+          echo "ChangeSet: ${CS_NAME}"
+
+          aws cloudformation describe-change-set \
+            --region "${AWS_REGION}" \
+            --stack-name "${STACK_NAME}" \
+            --change-set-name "${CS_NAME}" \
+            --query "{Status:Status,StatusReason:StatusReason,ExecutionStatus:ExecutionStatus,Changes:Changes}" \
+            --output json || true
+      - name: Get ApiEndpoint output
+        id: stack
+        run: |
+          set -euo pipefail
+          endpoint="$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --query "Stacks[0].Outputs[?OutputKey=='ApiEndpoint'].OutputValue | [0]" --output text)"
+          if [ -z "${endpoint}" ] || [ "${endpoint}" = "None" ]; then
+            echo "ApiEndpoint output not found for stack: ${STACK_NAME}" >&2
+            exit 1
+          fi
+          echo "api_endpoint=${endpoint}" >> "${GITHUB_OUTPUT}"
+          
+      - name: Debug shell
+        run: |
+          echo "SHELL=$SHELL"
+          which pwsh || true
+          pwsh -v || true
+
+      - name: Smoke test
+        run: |
+          pwsh -NoProfile -File ./scripts/smoke-test.ps1 -BaseUrl "${{ steps.stack.outputs.api_endpoint }}"
+

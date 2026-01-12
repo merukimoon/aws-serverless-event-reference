@@ -1,0 +1,466 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless Contact Form API (v1)
+
+Parameters:
+  TableNamePrefix:
+    Type: String
+    Default: ""
+    Description: Optional prefix for DynamoDB table names (defaults to stack name when empty).
+  CorsAllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "http://localhost:3000,http://127.0.0.1:3000"
+    Description: Allowed CORS origins for the HTTP API (set explicitly for production).
+  EventBusName:
+    Type: String
+    Default: default
+    Description: EventBridge event bus name to publish ContactSubmitted events to.
+  EnableXRayTracing:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable AWS X-Ray tracing for Lambda functions (Active vs PassThrough).
+
+Conditions:
+  XRayEnabled: !Equals [!Ref EnableXRayTracing, "true"]
+  TableNamePrefixProvided: !Not [!Equals [!Ref TableNamePrefix, ""]]
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures:
+      - x86_64
+    Timeout: 10
+    MemorySize: 256
+    Tracing: !If [XRayEnabled, Active, PassThrough]
+    Environment:
+      Variables:
+        SERVICE_NAME: serverless-contact
+        LOG_LEVEL: INFO
+        IDEMPOTENCY_TTL_SECONDS: "900"
+        MESSAGE_TTL_SECONDS: "604800"
+        EVENT_BUS_NAME: !Ref EventBusName
+        WORKER_IN_PROGRESS_STALE_SECONDS: "300"
+        WORKER_IDEMPOTENCY_LEASE_SECONDS: "300"
+
+Resources:
+  ContactHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      DefaultRouteSettings:
+        # HTTP API throttling is stage-level. These defaults are intentionally conservative.
+        ThrottlingRateLimit: 50
+        ThrottlingBurstLimit: 100
+      CorsConfiguration:
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - x-correlation-id
+          - x-idempotency-key
+          - Idempotency-Key
+        AllowOrigins: !Ref CorsAllowedOrigins
+
+  ContactMessagesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !If
+        - TableNamePrefixProvided
+        - !Sub "${TableNamePrefix}-messages"
+        - !Sub "${AWS::StackName}-messages"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !If
+        - TableNamePrefixProvided
+        - !Sub "${TableNamePrefix}-idempotency"
+        - !Sub "${AWS::StackName}-idempotency"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  ProcessingStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !If
+        - TableNamePrefixProvided
+        - !Sub "${TableNamePrefix}-processing-state"
+        - !Sub "${AWS::StackName}-processing-state"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  ContactApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      CodeUri: src/api
+      Handler: handler.handler
+      Environment:
+        Variables:
+          CONTACT_MESSAGES_TABLE: !Ref ContactMessagesTable
+          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ContactMessagesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IdempotencyTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/${EventBusName}"
+      Events:
+        ContactEndpoint:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContactHttpApi
+            Path: /contact
+            Method: POST
+        HealthEndpoint:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContactHttpApi
+            Path: /health
+            Method: GET
+
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints:
+          - handler.ts
+        Minify: false
+        Target: es2022
+        Sourcemap: true
+        Format: cjs
+
+  ContactEventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  ContactEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ContactEventsDLQ.Arn
+        maxReceiveCount: 5
+
+  ContactSubmittedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Route ContactSubmitted events to SQS for async processing
+      EventPattern:
+        source:
+          - serverless-contact
+        detail-type:
+          - ContactSubmitted
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ContactEventsQueue.Arn
+          Id: ContactEventsQueueTarget
+
+  ContactEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ContactEventsQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEventBridgeSendMessage
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt ContactEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt ContactSubmittedRule.Arn
+
+  ContactWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-worker"
+      CodeUri: src/worker
+      Handler: handler.handler
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+          PROCESSING_STATE_TABLE_NAME: !Ref ProcessingStateTable
+          PROCESSING_STATE_TTL_SECONDS: "2592000"
+          DELIVERY_TARGETS: email
+          SIMULATE_DELIVERY_FAILURE: "false"
+          FAILURE_MODE: transient
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt ContactEventsQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt IdempotencyTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ProcessingStateTable.Arn
+      Events:
+        ContactEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ContactEventsQueue.Arn
+            BatchSize: 1
+
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints:
+          - handler.ts
+        Minify: false
+        Target: es2022
+        Sourcemap: true
+        Format: cjs
+
+  ContactWorkerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-worker-errors"
+      AlarmDescription: "Alarm when the worker Lambda reports any errors."
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ContactWorkerFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  ContactApiEventBridgePublishFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-eventbridge-publish-failed"
+      AlarmDescription: "Alarm when the API fails to publish ContactSubmitted events to EventBridge."
+      Namespace: serverless-contact
+      MetricName: eventbridge.publish.failed
+      Dimensions:
+        - Name: Service
+          Value: serverless-contact
+        - Name: Component
+          Value: api
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  ContactWorkerFailedMetricAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-worker-failed-metric"
+      AlarmDescription: "Alarm when the worker emits any worker.failed metrics (5 minute window)."
+      Namespace: serverless-contact
+      MetricName: worker.failed
+      Dimensions:
+        - Name: Service
+          Value: serverless-contact
+        - Name: Component
+          Value: worker
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  ContactDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-dashboard"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "API Accepted (Sum/1m)",
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  [ "serverless-contact", "contact.accepted", "Service", "serverless-contact", "Component", "api" ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "API Duplicates (Sum/1m)",
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  [ "serverless-contact", "contact.duplicate", "Service", "serverless-contact", "Component", "api" ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "EventBridge Publish Failed (Sum/1m)",
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  [ "serverless-contact", "eventbridge.publish.failed", "Service", "serverless-contact", "Component", "api" ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Worker Processed (Sum/1m)",
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  [ "serverless-contact", "worker.processed", "Service", "serverless-contact", "Component", "worker" ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 12,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Worker Failed (Sum/1m)",
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  [ "serverless-contact", "worker.failed", "Service", "serverless-contact", "Component", "worker" ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 12,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "DLQ Visible Messages",
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${ContactEventsDLQ.QueueName}" ]
+                ]
+              }
+            }
+          ]
+        }
+
+  ContactEventsDLQMessagesVisibleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-contact-events-dlq-visible"
+      AlarmDescription: "Alarm when the ContactEventsDLQ has visible messages."
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ContactEventsDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiEndpoint:
+    Description: HTTP API endpoint
+    Value: !Sub "https://${ContactHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  ContactMessagesTableName:
+    Description: DynamoDB table for contact messages
+    Value: !Ref ContactMessagesTable
+  IdempotencyTableName:
+    Description: DynamoDB table for idempotency keys
+    Value: !Ref IdempotencyTable
+  ProcessingStateTableName:
+    Description: DynamoDB table for worker message processing state
+    Value: !Ref ProcessingStateTable
+  ContactEventsQueueUrl:
+    Description: SQS queue for ContactSubmitted events
+    Value: !Ref ContactEventsQueue
+  ContactEventsDLQUrl:
+    Description: SQS dead-letter queue for failed ContactSubmitted events
+    Value: !Ref ContactEventsDLQ
